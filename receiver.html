@@ -25,10 +25,11 @@ const LOOKAHEAD = 0.15; // seconds of scheduling cushion — the latency budget
 const context = cast.framework.CastReceiverContext.getInstance();
 function reply(msg){ if (senderId) context.sendCustomMessage(NS, senderId, msg); }
 
-// Scheduled AudioBufferSourceNodes, deliberately NOT an AudioWorklet: worklets need a
-// secure context (HTTPS), and this page is served to the device over http://, so
-// audioWorklet is undefined here. Back-to-back scheduled buffers run in an insecure
-// context and still hold latency to LOOKAHEAD plus the device's own output buffer.
+// Scheduled AudioBufferSourceNodes, deliberately NOT an AudioWorklet. Worklets need a
+// secure context: the GitHub Pages copy is HTTPS and would qualify, but the fallback this
+// very server hands out is http://, where audioWorklet is undefined. One page has to run
+// in both, so it uses the mechanism available in the weaker one. Back-to-back scheduled
+// buffers hold latency to LOOKAHEAD plus the device's own output buffer either way.
 function playPCM(arrayBuffer) {
   if (audioCtx.state === 'suspended') audioCtx.resume();
   // Both of these must bail, not just count. An odd byte length makes the Int16Array
