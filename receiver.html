@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AppMixer Receiver</title>
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body style="background:#111;color:#8f8;font-family:monospace">
+<div id="log">AppMixer receiver starting…</div>
+<script>
+const NS = 'urn:x-cast:com.olli.appmixer';
+const logEl = document.getElementById('log');
+function log(m){ logEl.textContent = m; }
+
+let audioCtx = null, cfg = null, nextTime = 0;
+let pc = null, senderId = null, offerSdp = null;
+let statFrames = 0, statMsgs = 0, statResets = 0;
+let statLastArrival = 0, statMaxGap = 0, statMinFrames = 1e9, statMaxFrames = 0;
+let statOddMsgs = 0, statFracMsgs = 0;
+let clockT0ctx = 0, clockT0perf = 0;
+const TONE = false;       // DIAG: replace incoming PCM content with a synth sine, same cadence/rate
+let tonePhase = 0;
+const LOOKAHEAD = 0.15; // seconds of scheduling cushion — the latency budget
+
+const context = cast.framework.CastReceiverContext.getInstance();
+function reply(msg){ if (senderId) context.sendCustomMessage(NS, senderId, msg); }
+
+// Scheduled AudioBufferSourceNodes, deliberately NOT an AudioWorklet: worklets need a
+// secure context (HTTPS), and this page is served to the device over http://, so
+// audioWorklet is undefined here. Back-to-back scheduled buffers run in an insecure
+// context and still hold latency to LOOKAHEAD plus the device's own output buffer.
+function playPCM(arrayBuffer) {
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  // Both of these must bail, not just count. An odd byte length makes the Int16Array
+  // constructor throw, which unwinds out of onmessage and loses the message anyway; a
+  // partial frame shears the channel interleave for every sample after it, so flooring
+  // and playing on turns one bad message into audible garble.
+  if (arrayBuffer.byteLength % 2 !== 0) { statOddMsgs++; return; }
+  const i16 = new Int16Array(arrayBuffer);
+  const ch = cfg.channels;
+  if (i16.length % ch !== 0) { statFracMsgs++; return; }
+  const frames = i16.length / ch;
+  if (frames === 0) return;
+  const tnow = performance.now();
+  if (statLastArrival) { const g = tnow - statLastArrival; if (g > statMaxGap) statMaxGap = g; }
+  statLastArrival = tnow;
+  if (frames < statMinFrames) statMinFrames = frames;
+  if (frames > statMaxFrames) statMaxFrames = frames;
+  const buf = audioCtx.createBuffer(ch, frames, cfg.sampleRate);
+  if (TONE) {
+    const w = 2 * Math.PI * 440 / cfg.sampleRate;
+    for (let f = 0; f < frames; f++) {
+      const s = Math.sin(tonePhase) * 0.2;
+      tonePhase += w;
+      for (let c = 0; c < ch; c++) buf.getChannelData(c)[f] = s;
+    }
+    if (tonePhase > 1e6) tonePhase -= 1e6;
+  } else {
+    for (let c = 0; c < ch; c++) {
+      const chan = buf.getChannelData(c);
+      for (let f = 0; f < frames; f++) chan[f] = i16[f * ch + c] / 32768;
+    }
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+  const now = audioCtx.currentTime;
+  // Re-prime on start or after an underrun; cap runaway latency if we drift ahead. This is a
+  // hard cut with no crossfade, so every reset is audible — hence the counter. The very first
+  // prime is not a reset and must not be counted, or every session reports a phantom one.
+  if (nextTime < now + 0.02 || nextTime > now + 0.5) {
+    if (nextTime !== 0) statResets++;
+    nextTime = now + LOOKAHEAD;
+  }
+  src.start(nextTime);
+  nextTime += buf.duration;
+  statFrames += frames; statMsgs++;
+}
+
+setInterval(() => {
+  if (!audioCtx) return;
+  if (!clockT0ctx) { clockT0ctx = audioCtx.currentTime; clockT0perf = performance.now(); }
+  const ctxEl = audioCtx.currentTime - clockT0ctx;
+  const wallEl = (performance.now() - clockT0perf) / 1000;
+  reply({ type: 'STATS', ctxRate: audioCtx.sampleRate, cfgRate: cfg ? cfg.sampleRate : 0,
+    frames: statFrames, msgs: statMsgs, resets: statResets,
+    drift: +(nextTime - audioCtx.currentTime).toFixed(3), state: audioCtx.state,
+    maxGap: +statMaxGap.toFixed(1), minFr: statMinFrames === 1e9 ? 0 : statMinFrames, maxFr: statMaxFrames,
+    oddMsgs: statOddMsgs, fracMsgs: statFracMsgs,
+    clockRatio: wallEl > 0.5 ? +(ctxEl / wallEl).toFixed(4) : 0 });
+  statFrames = 0; statMsgs = 0; statResets = 0;
+  statMaxGap = 0; statMinFrames = 1e9; statMaxFrames = 0;
+  statOddMsgs = 0; statFracMsgs = 0;
+}, 1000);
+
+async function handleOffer(data) {
+  // The Mac resends one identical offer until we answer, so dedupe on the SDP rather than on
+  // "we already have a peer". Bailing whenever pc existed meant a Mac that rebuilt its peer —
+  // app restart, zone reconnect — could never get back in, because disableIdleTimeout keeps
+  // this page alive indefinitely and it would ignore every offer for the rest of the session.
+  if (data.sdp === offerSdp) return;
+  if (pc) { log('new offer — renegotiating'); try { pc.close(); } catch (e) {} pc = null; }
+  offerSdp = data.sdp;
+
+  cfg = { sampleRate: data.sampleRate, channels: data.channels };
+  // Reuse the context when the format is unchanged: each AudioContext holds a real hardware
+  // output and a Cast device will not hand out an unbounded number of them.
+  if (!audioCtx || audioCtx.sampleRate !== cfg.sampleRate) {
+    if (audioCtx) { try { audioCtx.close(); } catch (e) {} }
+    audioCtx = new AudioContext({ sampleRate: cfg.sampleRate, latencyHint: 'interactive' });
+  }
+  audioCtx.resume();
+  nextTime = 0;
+  statLastArrival = 0;
+  clockT0ctx = 0;
+  log('offer: ' + cfg.sampleRate + 'Hz x' + cfg.channels);
+
+  pc = new RTCPeerConnection({ iceServers: [] });
+  pc.ondatachannel = (ev) => {
+    const dc = ev.channel;
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = () => log('data channel open — streaming');
+    dc.onmessage = (m) => playPCM(m.data);
+  };
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) reply({ type: 'ICE', candidate: ev.candidate.candidate,
+      sdpMid: ev.candidate.sdpMid, sdpMLineIndex: ev.candidate.sdpMLineIndex });
+  };
+  pc.oniceconnectionstatechange = () => log('ice: ' + pc.iceConnectionState);
+
+  await pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  reply({ type: 'ANSWER', sdp: answer.sdp });
+}
+
+async function handleRemoteIce(data) {
+  if (!pc) return;
+  try {
+    await pc.addIceCandidate({ candidate: data.candidate,
+      sdpMid: data.sdpMid, sdpMLineIndex: data.sdpMLineIndex });
+  } catch (err) { log('ice add failed: ' + err); }
+}
+
+context.addCustomMessageListener(NS, (e) => {
+  senderId = e.senderId;
+  const data = e.data;
+  if (data.type === 'OFFER') handleOffer(data);
+  else if (data.type === 'ICE') handleRemoteIce(data);
+});
+const opts = new cast.framework.CastReceiverOptions();
+opts.disableIdleTimeout = true; // no media element, so the default idle shutdown must be off
+context.start(opts);
+</script>
+</body>
+</html>
